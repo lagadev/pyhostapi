@@ -464,6 +464,38 @@ def api_stats():
     )
 
 
+@app.post("/api/errors")
+def api_errors():
+    rows = []
+    with LOCK:
+        ids = list(STATE.keys())
+    for bid in ids:
+        s = STATE.get(bid, {})
+        st = status_of(bid)
+        if st != "crashed" and not s.get("error"):
+            continue
+        last = ""
+        path = os.path.join(bdir(bid), "bot.log")
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 6000))
+                lines = [l for l in f.read().decode("utf-8", "replace").splitlines()
+                         if l.strip() and not l.startswith("[host] ----")]
+            for l in reversed(lines):
+                if re.search(r"(Error|Exception|Traceback|error:|failed)", l):
+                    last = l
+                    break
+            if not last and lines:
+                last = lines[-1]
+        rows.append({
+            "id": bid, "owner": s.get("owner"), "filename": s.get("filename", "bot.py"),
+            "status": st, "error": s.get("error", ""), "last": last[:200],
+            "restarts": s.get("restarts", 0),
+        })
+    return jsonify(ok=True, bots=rows)
+
+
 # ----------------------------------------------------------------- boot
 def boot():
     load_state()
