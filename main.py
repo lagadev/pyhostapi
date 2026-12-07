@@ -18,6 +18,7 @@ import ast
 import hmac
 import importlib.util
 import json
+import keyword
 import os
 import re
 import shutil
@@ -140,6 +141,7 @@ def start_proc(bid):
         "PYTHONUNBUFFERED": "1",
         "PYTHONPATH": os.path.join(d, "libs"),
     }
+    env.update(clean_env(s.get("env")))
     p = subprocess.Popen(
         [sys.executable, "-u", "bot.py"], cwd=d, env=env,
         stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -181,6 +183,7 @@ def info_of(bid):
         "mem_mb": round(rss_mb(p), 1) if alive else 0,
         "restarts": s.get("restarts", 0),
         "error": s.get("error", ""),
+        "env_keys": sorted((s.get("env") or {}).keys()),
     }
 
 
@@ -255,15 +258,38 @@ def norm(name):
     return re.split(r"[<>=!~\[; ]", name.strip(), maxsplit=1)[0].lower().replace("_", "-")
 
 
+RESERVED_ENV = {"PATH", "HOME", "PYTHONPATH", "LANG", "TZ", "PYTHONUNBUFFERED",
+                "API_KEY", "DATA_DIR", "PORT"}
+
+
+def clean_env(d):
+    """Keep only safe KEY=VALUE pairs a user may pass to their bot."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k, v in d.items():
+        k = str(k).strip()
+        if len(out) >= 20:
+            break
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,39}", k):
+            continue
+        if k.upper() in RESERVED_ENV or k.upper().startswith(("LD_", "PYTHON")):
+            continue
+        out[k] = str(v)[:1000]
+    return out
+
+
 def deploy_worker(bid, code, reqs):
     d = bdir(bid)
     try:
         lines = []
+        lines_seen = set()
         for raw in (reqs or "").splitlines():
             l = raw.split(" #")[0].strip()
             if not l or l.startswith("#"):
                 continue
-            if REQ_RE.match(l):
+            if REQ_RE.match(l) and not keyword.iskeyword(norm(l)) and norm(l) not in lines_seen:
+                lines_seen.add(norm(l))
                 lines.append(l)
             else:
                 log_line(bid, "ignored invalid requirement line: %s" % l[:80])
@@ -368,6 +394,7 @@ def api_deploy():
             "desired": "running", "installing": True, "restarts": old.get("restarts", 0),
             "created": old.get("created", int(time.time())), "crashes": [], "gave_up": False,
             "started_at": 0, "error": "",
+            "env": clean_env(b["env"]) if isinstance(b.get("env"), dict) else old.get("env", {}),
         }
         save_state()
     threading.Thread(target=deploy_worker, args=(bid, text, b.get("requirements", "")), daemon=True).start()
@@ -407,6 +434,21 @@ def api_restart(bid):
 def api_stop(bid):
     STATE[bid]["desired"] = "stopped"
     stop_proc(bid)
+
+
+@app.post("/api/setenv")
+def api_setenv():
+    bid = need_bot()
+    if not bid:
+        return err("bot not found", 404)
+    env = clean_env(body().get("env"))
+    with LOCK:
+        STATE[bid]["env"] = env
+        if STATE[bid].get("desired") == "running" and not STATE[bid].get("installing"):
+            STATE[bid]["crashes"] = []
+            start_proc(bid)
+        save_state()
+    return jsonify(ok=True, **info_of(bid))
 
 
 @app.post("/api/delete")
