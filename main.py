@@ -244,6 +244,13 @@ def detect_pkgs(code, d):
     return out
 
 
+REQ_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._-]+\])?"
+    r"(\s*(==|>=|<=|~=|!=|>|<)\s*[A-Za-z0-9.*+!_-]+(\s*,\s*(==|>=|<=|~=|!=|>|<)\s*[A-Za-z0-9.*+!_-]+)*)?"
+    r"(\s*;.*)?$"
+)
+
+
 def norm(name):
     return re.split(r"[<>=!~\[; ]", name.strip(), maxsplit=1)[0].lower().replace("_", "-")
 
@@ -251,21 +258,38 @@ def norm(name):
 def deploy_worker(bid, code, reqs):
     d = bdir(bid)
     try:
-        lines = [l.strip() for l in (reqs or "").splitlines()]
-        lines = [l for l in lines if l and not l.startswith(("#", "-"))][:60]
+        lines = []
+        for raw in (reqs or "").splitlines():
+            l = raw.split(" #")[0].strip()
+            if not l or l.startswith("#"):
+                continue
+            if REQ_RE.match(l):
+                lines.append(l)
+            else:
+                log_line(bid, "ignored invalid requirement line: %s" % l[:80])
+        lines = lines[:60]
         have = {norm(l) for l in lines}
         extra = [p for p in detect_pkgs(code, d) if norm(p) not in have]
         pkgs = lines + extra
         if pkgs:
             log_line(bid, "installing: " + ", ".join(pkgs))
+            libs = os.path.join(d, "libs")
+            base = [sys.executable, "-m", "pip", "install", "--no-cache-dir",
+                    "--disable-pip-version-check", "--target", libs]
             with PIP_SLOTS:
-                r = subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "--no-cache-dir",
-                     "--disable-pip-version-check", "--target", os.path.join(d, "libs")] + pkgs,
-                    capture_output=True, text=True, timeout=420,
-                )
-            if r.returncode != 0:
-                log_line(bid, "pip failed:\n" + (r.stderr or r.stdout)[-1500:])
+                r = subprocess.run(base + pkgs, capture_output=True, text=True, timeout=420)
+                if r.returncode != 0:
+                    # one bad package must not block the rest: retry one by one
+                    log_line(bid, "batch install failed, retrying one by one")
+                    for pk in pkgs:
+                        try:
+                            r1 = subprocess.run(base + [pk], capture_output=True, text=True, timeout=300)
+                        except Exception as e:
+                            log_line(bid, "pip error for %s: %s" % (pk, e))
+                            continue
+                        if r1.returncode != 0:
+                            log_line(bid, "could not install %s: %s" % (
+                                pk, (r1.stderr or r1.stdout).strip().splitlines()[-1][:160] if (r1.stderr or r1.stdout).strip() else "error"))
         with LOCK:
             if bid in STATE:
                 start_proc(bid)
